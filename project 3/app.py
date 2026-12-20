@@ -12,6 +12,15 @@ app.secret_key = "change-this-secret-key"  # needed for flash messages
 PER_PAGE = 5
 DEPARTMENTS = ("HR", "IT", "Finance", "Sales", "Marketing", "Operations")
 
+# Salary brackets for the dashboard: (label, lower bound inclusive, upper bound exclusive)
+BRACKETS = [
+    ("Below 40k", 0, 40000),
+    ("40k - 50k", 40000, 50000),
+    ("50k - 60k", 50000, 60000),
+    ("60k - 70k", 60000, 70000),
+    ("70k+", 70000, float("inf")),
+]
+
 
 def get_db():
     """Open one connection per request and reuse it."""
@@ -59,6 +68,9 @@ def init_db():
         ("Neha Gupta", "neha@example.com", "9876500010", "HR", 52000),
         ("Aditya Singh", "aditya@example.com", "9876500011", "Finance", 61000),
         ("Pooja Hegde", "pooja@example.com", "9876500012", "Marketing", 47000),
+        ("Manoj Kamat", "manoj@example.com", "9876500013", "Operations", 38000),
+        ("Isha Bhat", "isha@example.com", "9876500014", "IT", 78000),
+        ("Suresh Naik", "suresh@example.com", "9876500015", "Sales", 56000),
     ]
     conn.executemany(
         "INSERT INTO employees (name, email, phone, department, salary) VALUES (?, ?, ?, ?, ?)",
@@ -90,6 +102,17 @@ def validate(form):
     return (name[:50], email[:80], phone, department, int(salary)), None
 
 
+def safe_back():
+    """Only allow redirects to a path on this site (prevents open redirects)."""
+    back = request.form.get("back", "")
+    if back.startswith("/") and not back.startswith("//") and "\\" not in back:
+        return back
+    return url_for("index")
+
+
+# ---------------------------------------------------------------
+# Employees page (CRUD + search + filter + pagination)
+# ---------------------------------------------------------------
 @app.route("/")
 def index():
     db = get_db()
@@ -152,8 +175,7 @@ def add():
 @app.post("/update/<int:emp_id>")
 def update(emp_id):
     data, error = validate(request.form)
-    # keep the user on the same filtered page after saving
-    back = request.form.get("back") or url_for("index")
+    back = safe_back()  # keep the user on the same filtered page after saving
     if error:
         flash(error, "danger")
         return redirect(back)
@@ -173,12 +195,68 @@ def update(emp_id):
 
 @app.post("/delete/<int:emp_id>")
 def delete(emp_id):
-    back = request.form.get("back") or url_for("index")
+    back = safe_back()
     db = get_db()
     db.execute("DELETE FROM employees WHERE id = ?", (emp_id,))
     db.commit()
     flash("Employee deleted.", "warning")
     return redirect(back)
+
+
+# ---------------------------------------------------------------
+# Dashboard page (analytics)
+# ---------------------------------------------------------------
+@app.route("/dashboard")
+def dashboard():
+    db = get_db()
+
+    summary = db.execute(
+        """
+        SELECT COUNT(*)                  AS total,
+               COALESCE(SUM(salary), 0)  AS payroll,
+               COALESCE(AVG(salary), 0)  AS avg_salary,
+               COALESCE(MAX(salary), 0)  AS max_salary
+        FROM employees
+        """
+    ).fetchone()
+
+    by_dept = db.execute(
+        """
+        SELECT department,
+               COUNT(*)    AS count,
+               SUM(salary) AS payroll,
+               AVG(salary) AS avg_salary
+        FROM employees
+        GROUP BY department
+        ORDER BY count DESC, department
+        """
+    ).fetchall()
+
+    top = db.execute(
+        "SELECT name, salary FROM employees ORDER BY salary DESC, name LIMIT 5"
+    ).fetchall()
+
+    # Salary distribution: bucket every salary into a bracket
+    salaries = [r["salary"] for r in db.execute("SELECT salary FROM employees")]
+    bracket_counts = [
+        sum(1 for s in salaries if low <= s < high) for _, low, high in BRACKETS
+    ]
+
+    # Plain lists so they can be sent to Chart.js with |tojson
+    charts = {
+        "dept_labels": [r["department"] for r in by_dept],
+        "dept_counts": [r["count"] for r in by_dept],
+        "dept_avg": [round(r["avg_salary"]) for r in by_dept],
+        "dept_payroll": [r["payroll"] for r in by_dept],
+        "top_names": [r["name"] for r in top],
+        "top_salaries": [r["salary"] for r in top],
+        "range_labels": [label for label, _, _ in BRACKETS],
+        "range_counts": bracket_counts,
+    }
+
+    return render_template(
+        "dashboard.html", summary=summary, by_dept=by_dept, charts=charts
+    )
 
 
 if __name__ == "__main__":
